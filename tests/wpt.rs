@@ -158,7 +158,7 @@ fn refused(relative_to: Option<&str>) -> Vec<String> {
         })
         .filter_map(|row| text(row, "input").map(str::to_owned))
         .collect();
-    assert!(!inputs.is_empty());
+    assert_ne!(inputs, Vec::<String>::new());
     inputs
 }
 
