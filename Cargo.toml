@@ -1,0 +1,31 @@
+[package]
+name = "uriel"
+version = "0.1.0"
+edition = "2024"
+description = "URL parser of the WHATWG URL Standard with relative resolution, IDNA hosts, Punycode, and percent-encoding"
+license = "MIT"
+repository = "https://github.com/riya-amemiya/uriel"
+keywords = ["url", "parser", "whatwg", "idna", "punycode"]
+categories = ["parser-implementations", "web-programming", "encoding"]
+include = ["/src", "/README.md", "/LICENSE"]
+
+[dependencies]
+runicode = "0.1.0"
+
+[dev-dependencies]
+url = "=2.5.9"
+
+[[bench]]
+name = "speed"
+harness = false
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+many_single_char_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
