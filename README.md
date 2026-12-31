@@ -29,10 +29,10 @@ fn main() -> Result<(), ParseError> {
 
 | Item | Contents |
 | --- | --- |
-| `Url::parse` | Parses an absolute URL |
+| `Url::parse`, `str::parse` | Parse an absolute URL |
 | `Url::join` | Resolves a relative reference against the URL |
 | `as_str`, `scheme`, `username`, `password`, `host_str`, `host`, `port`, `port_or_known_default`, `path`, `query`, `fragment` | The serialized URL and its components, as slices of one string |
-| `set_username`, `set_password` | Replace the credentials, and return `false` for a URL that cannot hold them |
+| `set_scheme`, `set_username`, `set_password`, `set_host`, `set_port`, `set_path`, `set_query`, `set_fragment` | Replace one component as the setters of the URL Standard do, and return `false` for a value or a URL that the standard refuses |
 | `Host` | The host as a domain, an IPv4 address, or an IPv6 address |
 | `ParseError` | The reason for which a URL is refused |
 
@@ -40,7 +40,7 @@ A domain under `http`, `https`, `ws`, `wss`, `ftp`, or `file` is percent-decoded
 
 ## Tests
 
-`cargo test` runs the unit tests and every row of `urltestdata.json` of [web-platform-tests](https://github.com/web-platform-tests/wpt/tree/master/url), as it was on December 25, 2026. The file and its license are in `tests/data`.
+`cargo test` runs the unit tests, every row of `urltestdata.json` of [web-platform-tests](https://github.com/web-platform-tests/wpt/tree/master/url), as it was on December 25, 2026, and the rows of `setters_tests.json` for the setters of the crate, as it was on December 31, 2026. The files and their license are in `tests/data`.
 
 ## Benchmark
 
@@ -57,7 +57,7 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run url
 ```
 
-The target parses and joins the input, sets the credentials, and checks that each result is ASCII text that parses to itself.
+The target parses and joins the input, replaces each component, and checks that each result is ASCII text that parses to itself, except that the text after a change to the scheme `file` only has to parse.
 
 ## License
 

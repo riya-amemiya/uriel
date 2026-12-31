@@ -5,6 +5,7 @@ use std::str::Chars;
 use uriel::{ParseError, Url};
 
 const DATA: &str = include_str!("data/urltestdata.json");
+const SETTERS: &str = include_str!("data/setters_tests.json");
 
 type Row = HashMap<String, Option<String>>;
 
@@ -93,27 +94,57 @@ impl Reader<'_> {
                 '}' => return row,
                 '"' => {
                     let key = self.string();
-                    let value = self.value();
-                    assert_eq!(row.insert(key, value), None);
+                    if key == "expected" {
+                        assert_eq!(self.token(), ':');
+                        assert_eq!(self.token(), '{');
+                        row.extend(
+                            self.row()
+                                .into_iter()
+                                .map(|(getter, value)| (format!("expected {getter}"), value)),
+                        );
+                    } else {
+                        let value = self.value();
+                        assert_eq!(row.insert(key, value), None);
+                    }
                 }
                 c => panic!("{c} starts no key"),
+            }
+        }
+    }
+
+    fn rows(&mut self) -> Vec<Row> {
+        assert_eq!(self.token(), '[');
+        let mut rows = Vec::new();
+        loop {
+            match self.token() {
+                ']' => return rows,
+                '"' => drop(self.string()),
+                '{' => rows.push(self.row()),
+                c => panic!("{c} starts no row"),
             }
         }
     }
 }
 
 fn rows() -> Vec<Row> {
-    let mut reader = Reader {
+    Reader {
         rest: DATA.chars().peekable(),
+    }
+    .rows()
+}
+
+fn setter_rows(setter: &str) -> Vec<Row> {
+    let mut reader = Reader {
+        rest: SETTERS.chars().peekable(),
     };
-    assert_eq!(reader.token(), '[');
-    let mut rows = Vec::new();
+    assert_eq!(reader.token(), '{');
     loop {
-        match reader.token() {
-            ']' => return rows,
-            '"' => drop(reader.string()),
-            '{' => rows.push(reader.row()),
-            c => panic!("{c} starts no row"),
+        assert_eq!(reader.token(), '"');
+        let key = reader.string();
+        assert_eq!(reader.token(), ':');
+        let rows = reader.rows();
+        if key == setter {
+            return rows;
         }
     }
 }
@@ -143,6 +174,28 @@ fn check(getter: &str, read: impl Fn(&Url) -> String) {
                     text(row, "base")
                 )
             })
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn check_setter(setter: &str, set: impl Fn(&mut Url, &str) -> bool) {
+    let wrong: Vec<_> = setter_rows(setter)
+        .iter()
+        .filter_map(|row| {
+            let [href, value, expected] = ["href", "new_value", "expected href"]
+                .map(|key| text(row, key).expect("a row without one of its texts"));
+            let before = Url::parse(href).expect("a row with a URL that does not parse");
+            let mut url = before.clone();
+            let done = set(&mut url, value);
+            (url.as_str() != expected
+                || Url::parse(expected).as_ref() != Ok(&url)
+                || !(done || url == before))
+                .then(|| {
+                    format!(
+                        "{value:?} on {href:?} gives {done} and {url:?} instead of {expected:?}"
+                    )
+                })
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -283,5 +336,60 @@ fn fragment_returns_the_hash_without_its_number_sign() {
     check("hash", |url| match url.fragment() {
         None | Some("") => String::new(),
         Some(fragment) => format!("#{fragment}"),
+    });
+}
+
+#[test]
+fn set_scheme_follows_the_protocol_setter() {
+    check_setter("protocol", Url::set_scheme);
+}
+
+#[test]
+fn set_username_follows_the_username_setter() {
+    check_setter("username", Url::set_username);
+}
+
+#[test]
+fn set_password_follows_the_password_setter() {
+    check_setter("password", |url, value| url.set_password(Some(value)));
+}
+
+#[test]
+fn set_host_follows_the_hostname_setter() {
+    check_setter("hostname", Url::set_host);
+}
+
+#[test]
+fn set_port_follows_the_port_setter() {
+    check_setter("port", |url, value| {
+        if value.is_empty() {
+            return url.set_port(None);
+        }
+        value
+            .replace(['\t', '\n', '\r'], "")
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .is_ok_and(|port| url.set_port(Some(port)))
+    });
+}
+
+#[test]
+fn set_path_follows_the_pathname_setter() {
+    check_setter("pathname", Url::set_path);
+}
+
+#[test]
+fn set_query_follows_the_search_setter() {
+    check_setter("search", |url, value| {
+        url.set_query((!value.is_empty()).then(|| value.strip_prefix('?').unwrap_or(value)))
+    });
+}
+
+#[test]
+fn set_fragment_follows_the_hash_setter() {
+    check_setter("hash", |url, value| {
+        url.set_fragment((!value.is_empty()).then(|| value.strip_prefix('#').unwrap_or(value)))
     });
 }

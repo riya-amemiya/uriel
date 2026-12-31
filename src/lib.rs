@@ -31,6 +31,7 @@ mod tests;
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 /// The reason why [`Url::parse`] or [`Url::join`] refuses a URL.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -297,6 +298,50 @@ impl Url {
             .map(|start| &self.text[start as usize + 1..])
     }
 
+    /// Replaces the scheme.
+    ///
+    /// The scheme is written in lowercase, and a `:` in `scheme` ends it. A port
+    /// that is the default port of the new scheme is dropped. The host and the
+    /// path are kept as they are, so `http://localhost/` with the scheme `file`
+    /// becomes `file://localhost/`, which [`Url::parse`] writes as `file:///`.
+    ///
+    /// Returns `false` and leaves the URL unchanged when `scheme` is not a
+    /// scheme, when only one of the two schemes is
+    /// [special](Url#special-schemes), when the new scheme is `file` and the URL
+    /// has credentials or a port, when the old scheme is `file`, the new one is
+    /// not, and the URL has no host, or when the result would be longer than
+    /// [`u32::MAX`] bytes.
+    ///
+    /// ```
+    /// use uriel::Url;
+    ///
+    /// let mut url = Url::parse("http://example.com:443/")?;
+    /// assert!(url.set_scheme("https"));
+    /// assert_eq!(url.as_str(), "https://example.com/");
+    /// assert!(!url.set_scheme("mailto"));
+    /// # Ok::<(), uriel::ParseError>(())
+    /// ```
+    pub fn set_scheme(&mut self, scheme: &str) -> bool {
+        let mut with = parse::unbroken(scheme).into_owned();
+        with.push(':');
+        let Some(end) = parse::scheme_end(with.as_bytes()) else {
+            return false;
+        };
+        with.truncate(end);
+        with.make_ascii_lowercase();
+        if parse::special(&with) != parse::special(self.scheme())
+            || (with == "file" && self.has_credentials_or_port())
+            || (with != "file" && self.scheme() == "file" && self.host == HostKind::None)
+            || !self.splice(0, self.scheme_end as usize, &with)
+        {
+            return false;
+        }
+        self.username_end = self.username_end - self.scheme_end + end as u32;
+        self.scheme_end = end as u32;
+        self.set_port(self.port);
+        true
+    }
+
     /// Replaces the username, or removes it when `username` is empty.
     ///
     /// The username is percent-encoded, except that a `%` in it is kept, so a
@@ -373,22 +418,213 @@ impl Url {
         }
     }
 
+    /// Replaces the host, or removes it when `host` is empty.
+    ///
+    /// The host is read as [`Url::parse`] reads it, so a domain is written in
+    /// lowercase ASCII, and an IPv6 address stands in brackets. The first `/`,
+    /// `?`, or `#` in `host`, or `\` under a [special
+    /// scheme](Url#special-schemes), ends it. The host `localhost` is removed
+    /// under the scheme `file`.
+    ///
+    /// Returns `false` and leaves the URL unchanged when the URL has an opaque
+    /// path, when `host` is not valid or has a `:` outside brackets, when `host`
+    /// is empty and the URL has credentials, a port, or a special scheme other
+    /// than `file`, or when the result would be longer than [`u32::MAX`] bytes.
+    /// [`Url::set_port`] replaces the port.
+    ///
+    /// ```
+    /// use uriel::Url;
+    ///
+    /// let mut url = Url::parse("https://example.com:8443/docs")?;
+    /// assert!(url.set_host("[::1]"));
+    /// assert_eq!(url.as_str(), "https://[::1]:8443/docs");
+    /// assert!(!url.set_host(""));
+    /// # Ok::<(), uriel::ParseError>(())
+    /// ```
+    pub fn set_host(&mut self, host: &str) -> bool {
+        if self.has_opaque_path() {
+            return false;
+        }
+        let input = parse::unbroken(host);
+        let name = &input[..parse::segment_end(&input, parse::special(self.scheme()))];
+        if parse::port_colon(name).is_some() || (name.is_empty() && self.has_credentials_or_port())
+        {
+            return false;
+        }
+        let (from, to, slashes) = if self.has_authority() {
+            (self.host_start, self.host_end, "")
+        } else {
+            (self.scheme_end + 1, self.path_start, "//")
+        };
+        let mut with = String::from(slashes);
+        let Ok(kind) = parse::host(name, self.scheme(), &mut with) else {
+            return false;
+        };
+        let Some(by) = self.replace(from as usize, to as usize, &with) else {
+            return false;
+        };
+        self.host = kind;
+        self.host_start = from + slashes.len() as u32;
+        self.host_end = from + with.len() as u32;
+        if !slashes.is_empty() {
+            self.username_end = self.host_start;
+        }
+        self.move_path(by);
+        true
+    }
+
+    /// Replaces the port, or removes it when `port` is `None` or the default port
+    /// of the scheme.
+    ///
+    /// Returns `false` and leaves the URL unchanged when the URL has no host or
+    /// its scheme is `file`, or when the result would be longer than
+    /// [`u32::MAX`] bytes.
+    ///
+    /// ```
+    /// use uriel::Url;
+    ///
+    /// let mut url = Url::parse("https://example.com/")?;
+    /// assert!(url.set_port(Some(8443)));
+    /// assert_eq!(url.as_str(), "https://example.com:8443/");
+    /// assert!(url.set_port(Some(443)));
+    /// assert_eq!(url.as_str(), "https://example.com/");
+    /// # Ok::<(), uriel::ParseError>(())
+    /// ```
+    pub fn set_port(&mut self, port: Option<u16>) -> bool {
+        if self.keeps_credentials() {
+            return false;
+        }
+        let port = port.filter(|_| port != parse::default_port(self.scheme()));
+        let with = port.map_or_else(String::new, |port| format!(":{port}"));
+        let Some(by) = self.replace(self.host_end as usize, self.path_start as usize, &with) else {
+            return false;
+        };
+        self.port = port;
+        self.move_path(by);
+        true
+    }
+
+    /// Replaces the path.
+    ///
+    /// The path starts with `/` whether or not `path` does, except that an empty
+    /// `path` gives an empty path when the URL has a host and its scheme is not
+    /// [special](Url#special-schemes). Its `.` and `..` segments are resolved,
+    /// and it is percent-encoded with its `?` and `#`, except that a `%` in it is
+    /// kept.
+    ///
+    /// Returns `false` and leaves the URL unchanged when the URL has an opaque
+    /// path, or when the result would be longer than [`u32::MAX`] bytes.
+    ///
+    /// ```
+    /// use uriel::Url;
+    ///
+    /// let mut url = Url::parse("https://example.com/docs?page=2")?;
+    /// assert!(url.set_path("a/../what is this?"));
+    /// assert_eq!(url.as_str(), "https://example.com/what%20is%20this%3F?page=2");
+    ///
+    /// let mut mail = Url::parse("mailto:user@example.com")?;
+    /// assert!(!mail.set_path("/docs"));
+    /// # Ok::<(), uriel::ParseError>(())
+    /// ```
+    pub fn set_path(&mut self, path: &str) -> bool {
+        !self.has_opaque_path() && parse::with_path(self, path).map(|url| *self = url).is_ok()
+    }
+
+    /// Replaces the query, or removes it with its `?` when `query` is `None`.
+    ///
+    /// `query` is the text after the `?`, as [`Url::query`] returns it, so a `?`
+    /// at its start becomes a part of the query. It is percent-encoded, except
+    /// that a `%` in it is kept, and `Some("")` leaves the `?` alone.
+    ///
+    /// Returns `false` and leaves the URL unchanged when the result would be
+    /// longer than [`u32::MAX`] bytes.
+    ///
+    /// ```
+    /// use uriel::Url;
+    ///
+    /// let mut url = Url::parse("https://example.com/docs?page=2#top")?;
+    /// assert!(url.set_query(Some("q=a b")));
+    /// assert_eq!(url.as_str(), "https://example.com/docs?q=a%20b#top");
+    /// assert!(url.set_query(None));
+    /// assert_eq!(url.as_str(), "https://example.com/docs#top");
+    /// # Ok::<(), uriel::ParseError>(())
+    /// ```
+    pub fn set_query(&mut self, query: Option<&str>) -> bool {
+        let from = self.path_end();
+        let set = if parse::special(self.scheme()) {
+            &encode::SPECIAL_QUERY
+        } else {
+            &encode::QUERY
+        };
+        let Some(by) = self.replace(from, self.query_end(), &marked('?', query, set)) else {
+            return false;
+        };
+        self.query_start = query.map(|_| from as u32);
+        self.fragment_start = self.fragment_start.map(|start| start.wrapping_add(by));
+        true
+    }
+
+    /// Replaces the fragment, or removes it with its `#` when `fragment` is
+    /// `None`.
+    ///
+    /// `fragment` is the text after the `#`, as [`Url::fragment`] returns it, so a
+    /// `#` at its start becomes a part of the fragment. It is percent-encoded,
+    /// except that a `%` in it is kept, and `Some("")` leaves the `#` alone.
+    ///
+    /// Returns `false` and leaves the URL unchanged when the result would be
+    /// longer than [`u32::MAX`] bytes.
+    ///
+    /// ```
+    /// use uriel::Url;
+    ///
+    /// let mut url = Url::parse("https://example.com/docs#top")?;
+    /// assert!(url.set_fragment(Some("the end")));
+    /// assert_eq!(url.as_str(), "https://example.com/docs#the%20end");
+    /// # Ok::<(), uriel::ParseError>(())
+    /// ```
+    pub fn set_fragment(&mut self, fragment: Option<&str>) -> bool {
+        let from = self.query_end();
+        let with = marked('#', fragment, &encode::FRAGMENT);
+        if self.replace(from, self.text.len(), &with).is_none() {
+            return false;
+        }
+        self.fragment_start = fragment.map(|_| from as u32);
+        true
+    }
+
     fn keeps_credentials(&self) -> bool {
         self.host_str().is_none_or(str::is_empty) || self.scheme() == "file"
     }
 
+    fn has_credentials_or_port(&self) -> bool {
+        self.host_start > self.scheme_end + 3 || self.port.is_some()
+    }
+
     fn splice(&mut self, from: usize, to: usize, with: &str) -> bool {
-        if u32::try_from(self.text.len() - (to - from) + with.len()).is_err() {
+        let Some(by) = self.replace(from, to, with) else {
             return false;
-        }
-        self.text.replace_range(from..to, with);
-        let moved = |at: u32| (at as usize - to + from + with.len()) as u32;
-        self.host_start = moved(self.host_start);
-        self.host_end = moved(self.host_end);
-        self.path_start = moved(self.path_start);
-        self.query_start = self.query_start.map(moved);
-        self.fragment_start = self.fragment_start.map(moved);
+        };
+        self.host_start = self.host_start.wrapping_add(by);
+        self.host_end = self.host_end.wrapping_add(by);
+        self.move_path(by);
         true
+    }
+
+    fn replace(&mut self, from: usize, to: usize, with: &str) -> Option<u32> {
+        let before = self.text.len();
+        let after = u32::try_from(before - (to - from) + with.len()).ok()?;
+        self.text.replace_range(from..to, with);
+        Some(after.wrapping_sub(before as u32))
+    }
+
+    fn move_path(&mut self, by: u32) {
+        self.path_start = self.path_start.wrapping_add(by);
+        self.query_start = self.query_start.map(|start| start.wrapping_add(by));
+        self.fragment_start = self.fragment_start.map(|start| start.wrapping_add(by));
+    }
+
+    pub(crate) fn has_opaque_path(&self) -> bool {
+        self.text.as_bytes().get(self.scheme_end as usize + 1) != Some(&b'/')
     }
 
     pub(crate) fn has_authority(&self) -> bool {
@@ -411,6 +647,23 @@ impl Url {
     fn path_end(&self) -> usize {
         self.query_start
             .map_or_else(|| self.query_end(), |start| start as usize)
+    }
+}
+
+fn marked(mark: char, value: Option<&str>, set: &encode::Set) -> String {
+    let mut text = String::new();
+    if let Some(value) = value {
+        text.push(mark);
+        encode::push(&mut text, &parse::unbroken(value), set);
+    }
+    text
+}
+
+impl FromStr for Url {
+    type Err = ParseError;
+
+    fn from_str(input: &str) -> Result<Self, ParseError> {
+        Self::parse(input)
     }
 }
 

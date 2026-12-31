@@ -26,6 +26,13 @@ fn join_error(base: &str, input: &str) -> Option<ParseError> {
     parsed(base).join(input).err()
 }
 
+fn changed(input: &str, set: impl FnOnce(&mut Url) -> bool) -> Option<Url> {
+    let mut url = parsed(input);
+    let done = set(&mut url);
+    assert!(done || url == parsed(input), "{input}: {url}");
+    done.then_some(url)
+}
+
 fn ascii(domain: &str) -> Option<String> {
     let mut out = String::new();
     idna::to_ascii(domain, &mut out).then_some(out)
@@ -1306,6 +1313,7 @@ fn setters_refuse_a_url_without_a_host() {
         let mut url = parsed(input);
         assert!(!url.set_username("u"), "{input}");
         assert!(!url.set_password(Some("p")), "{input}");
+        assert!(!url.set_port(Some(81)), "{input}");
         assert_eq!(url.as_str(), input);
     }
 }
@@ -1316,8 +1324,297 @@ fn setters_refuse_a_file_url() {
         let mut url = parsed(input);
         assert!(!url.set_username("u"), "{input}");
         assert!(!url.set_password(Some("p")), "{input}");
+        assert!(!url.set_port(Some(81)), "{input}");
         assert_eq!(url.as_str(), input);
     }
+}
+
+#[test]
+fn a_url_parses_from_a_str() {
+    assert_eq!("http://H".parse(), Url::parse("http://h/"));
+    assert_eq!("/x".parse::<Url>(), Err(ParseError::RelativeUrlWithoutBase));
+}
+
+#[test]
+fn set_scheme_replaces_the_scheme_and_keeps_the_rest() {
+    assert_eq!(
+        changed("http://u:p@h:81/x?q#f", |url| url.set_scheme("WSS")),
+        Some(parsed("wss://u:p@h:81/x?q#f"))
+    );
+}
+
+#[test]
+fn set_scheme_replaces_the_scheme_before_an_opaque_path() {
+    assert_eq!(
+        changed("mailto:a@b?q#f", |url| url.set_scheme("im")),
+        Some(parsed("im:a@b?q#f"))
+    );
+}
+
+#[test]
+fn set_scheme_reads_the_text_before_a_colon() {
+    assert_eq!(
+        changed("http://h/", |url| url.set_scheme("ftp://x")),
+        Some(parsed("ftp://h/"))
+    );
+}
+
+#[test]
+fn set_scheme_drops_the_default_port_of_the_new_scheme() {
+    assert_eq!(
+        changed("http://h:443/x?q#f", |url| url.set_scheme("https")),
+        Some(parsed("https://h/x?q#f"))
+    );
+}
+
+#[test]
+fn set_scheme_refuses_a_text_that_is_no_scheme() {
+    for scheme in ["", ":", "1a", "a b", "\u{e9}"] {
+        assert_eq!(changed("foo://h", |url| url.set_scheme(scheme)), None);
+    }
+}
+
+#[test]
+fn set_scheme_refuses_a_change_between_a_special_and_another_scheme() {
+    assert_eq!(changed("http://h/", |url| url.set_scheme("foo")), None);
+    assert_eq!(changed("foo://h/", |url| url.set_scheme("http")), None);
+}
+
+#[test]
+fn set_scheme_refuses_file_for_a_url_with_credentials_or_a_port() {
+    for input in ["http://u@h/", "http://:p@h/", "http://h:81/"] {
+        assert_eq!(changed(input, |url| url.set_scheme("file")), None);
+    }
+}
+
+#[test]
+fn set_scheme_refuses_another_scheme_for_a_file_url_without_a_host() {
+    assert_eq!(changed("file:///x", |url| url.set_scheme("http")), None);
+    assert_eq!(
+        changed("file:///x", |url| url.set_scheme("file")),
+        Some(parsed("file:///x"))
+    );
+    assert_eq!(
+        changed("file://h/x", |url| url.set_scheme("http")),
+        Some(parsed("http://h/x"))
+    );
+}
+
+#[test]
+fn set_scheme_keeps_the_host_localhost_under_file() {
+    let url = changed("http://localhost/x", |url| url.set_scheme("file"));
+    assert_eq!(url.as_ref().map(Url::as_str), Some("file://localhost/x"));
+    assert_eq!(url.as_ref().and_then(Url::host_str), Some("localhost"));
+}
+
+#[test]
+fn set_host_replaces_the_host_and_keeps_the_rest() {
+    for host in ["example.com", "1.2.3.4", "[::1]"] {
+        assert_eq!(
+            changed("http://u:p@h:81/x?q#f", |url| url.set_host(host)),
+            Some(parsed(&format!("http://u:p@{host}:81/x?q#f")))
+        );
+    }
+}
+
+#[test]
+fn set_host_writes_a_domain_in_ascii() {
+    assert_eq!(
+        changed("http://h/", |url| url.set_host("B\u{fc}cher.example")),
+        Some(parsed("http://xn--bcher-kva.example/"))
+    );
+}
+
+#[test]
+fn set_host_reads_the_text_before_the_path() {
+    for host in ["a/b", "a?b", "a#b", "a\\b"] {
+        assert_eq!(
+            changed("http://h/x", |url| url.set_host(host)),
+            Some(parsed("http://a/x"))
+        );
+    }
+}
+
+#[test]
+fn set_host_refuses_a_host_with_a_port() {
+    for input in ["http://h/", "foo://h/", "file:///"] {
+        assert_eq!(changed(input, |url| url.set_host("a:81")), None);
+    }
+}
+
+#[test]
+fn set_host_refuses_a_host_that_does_not_parse() {
+    for host in ["a b", "1.2.3.256", "[::1", "[::g]", "\u{ad}"] {
+        assert_eq!(changed("http://h/", |url| url.set_host(host)), None);
+    }
+}
+
+#[test]
+fn set_host_refuses_an_empty_host_that_the_url_needs() {
+    for input in ["http://h/", "foo://u@h/", "foo://:p@h/", "foo://h:81/"] {
+        assert_eq!(changed(input, |url| url.set_host("")), None);
+    }
+}
+
+#[test]
+fn set_host_removes_the_host_with_an_empty_text() {
+    assert_eq!(
+        changed("file://h/x?q#f", |url| url.set_host("")),
+        Some(parsed("file:///x?q#f"))
+    );
+    assert_eq!(
+        changed("foo://h/x?q#f", |url| url.set_host("")),
+        Some(parsed("foo:///x?q#f"))
+    );
+}
+
+#[test]
+fn set_host_removes_the_host_localhost_of_a_file_url() {
+    assert_eq!(
+        changed("file://h/x", |url| url.set_host("LOCALHOST")),
+        Some(parsed("file:///x"))
+    );
+}
+
+#[test]
+fn set_host_adds_a_host_to_a_url_that_has_only_a_path() {
+    assert_eq!(
+        changed("foo:/x?q#f", |url| url.set_host("h")),
+        Some(parsed("foo://h/x?q#f"))
+    );
+    assert_eq!(
+        changed("foo:/.//x", |url| url.set_host("h")),
+        Some(parsed("foo://h//x"))
+    );
+}
+
+#[test]
+fn set_host_and_set_path_refuse_an_opaque_path() {
+    assert_eq!(changed("mailto:a@b", |url| url.set_host("h")), None);
+    assert_eq!(changed("mailto:a@b", |url| url.set_path("/x")), None);
+}
+
+#[test]
+fn set_port_adds_replaces_and_removes_the_port() {
+    assert_eq!(
+        changed("http://u:p@h/x?q#f", |url| url.set_port(Some(81))),
+        Some(parsed("http://u:p@h:81/x?q#f"))
+    );
+    assert_eq!(
+        changed("http://h:81/x?q#f", |url| url.set_port(Some(65535))),
+        Some(parsed("http://h:65535/x?q#f"))
+    );
+    assert_eq!(
+        changed("http://h:81/x?q#f", |url| url.set_port(None)),
+        Some(parsed("http://h/x?q#f"))
+    );
+}
+
+#[test]
+fn set_port_reads_the_default_port_as_none() {
+    assert_eq!(
+        changed("https://h:81/", |url| url.set_port(Some(443))),
+        Some(parsed("https://h/"))
+    );
+    assert_eq!(
+        changed("foo://h", |url| url.set_port(Some(443))),
+        Some(parsed("foo://h:443"))
+    );
+}
+
+#[test]
+fn set_path_resolves_dots_and_keeps_the_rest() {
+    assert_eq!(
+        changed("http://u:p@h:81/x?q#f", |url| url.set_path("a/./b/../c d")),
+        Some(parsed("http://u:p@h:81/a/c%20d?q#f"))
+    );
+}
+
+#[test]
+fn set_path_percent_encodes_a_question_mark_and_a_number_sign() {
+    assert_eq!(
+        changed("http://h/x?q", |url| url.set_path("/a?b#c%3f")),
+        Some(parsed("http://h/a%3Fb%23c%3f?q"))
+    );
+}
+
+#[test]
+fn set_path_reads_an_empty_path_as_a_slash_without_a_host_or_under_a_special_scheme() {
+    for (input, output) in [
+        ("http://h/x?q", "http://h/?q"),
+        ("foo:/x?q", "foo:/?q"),
+        ("foo://h/x?q", "foo://h?q"),
+    ] {
+        assert_eq!(changed(input, |url| url.set_path("")), Some(parsed(output)));
+    }
+}
+
+#[test]
+fn set_path_marks_a_path_that_reads_like_a_host() {
+    assert_eq!(
+        changed("foo:/x?q", |url| url.set_path("//y")),
+        Some(parsed("foo:/.//y?q"))
+    );
+    assert_eq!(
+        changed("foo:/.//y?q", |url| url.set_path("/x")),
+        Some(parsed("foo:/x?q"))
+    );
+}
+
+#[test]
+fn set_query_replaces_and_removes_the_query_before_the_fragment() {
+    for (query, output) in [
+        (Some("a b"), "http://h/x?a%20b#f"),
+        (Some(""), "http://h/x?#f"),
+        (None, "http://h/x#f"),
+    ] {
+        for input in ["http://h/x?q#f", "http://h/x#f"] {
+            assert_eq!(
+                changed(input, |url| url.set_query(query)),
+                Some(parsed(output))
+            );
+        }
+    }
+}
+
+#[test]
+fn set_query_percent_encodes_an_apostrophe_only_under_a_special_scheme() {
+    assert_eq!(
+        changed("http://h/", |url| url.set_query(Some("?'#"))),
+        Some(parsed("http://h/??%27%23"))
+    );
+    assert_eq!(
+        changed("mailto:a@b", |url| url.set_query(Some("?'#"))),
+        Some(parsed("mailto:a@b??'%23"))
+    );
+}
+
+#[test]
+fn set_fragment_replaces_and_removes_the_fragment() {
+    for (fragment, output) in [
+        (Some("#a b"), "http://h/x?q##a%20b"),
+        (Some(""), "http://h/x?q#"),
+        (None, "http://h/x?q"),
+    ] {
+        for input in ["http://h/x?q#f", "http://h/x?q"] {
+            assert_eq!(
+                changed(input, |url| url.set_fragment(fragment)),
+                Some(parsed(output))
+            );
+        }
+    }
+}
+
+#[test]
+fn setters_drop_tabs_and_line_breaks() {
+    assert_eq!(
+        changed("http://h/", |url| url.set_scheme("w\ts\ns\r")
+            && url.set_host("e\tx\na\r")
+            && url.set_path("/\ta\nb\r")
+            && url.set_query(Some("\tc\nd\r"))
+            && url.set_fragment(Some("\te\nf\r"))),
+        Some(parsed("wss://exa/ab?cd#ef"))
+    );
 }
 
 #[test]
