@@ -23,8 +23,7 @@ A `Url` owns the serialized URL as one `String` and the offsets of its
 components as `u32`, so an accessor returns a slice of that string and
 allocates nothing. `Draft::finish`, which ends every `Url::parse` and
 `Url::join`, refuses a text longer than `u32::MAX` bytes with
-`ParseError::Overflow`, and `Url::splice`, which writes the credentials,
-refuses it by returning `false`.
+`ParseError::Overflow`, and a setter refuses it by returning `false`.
 
 | Field            | Position in the text                                           |
 | ---------------- | -------------------------------------------------------------- |
@@ -43,16 +42,56 @@ without parsing the text again. `port` holds the port as a number, and is
 back to 80 for `http` and `ws`, 443 for `https` and `wss`, and 21 for
 `ftp`.
 
-`set_username` and `set_password` replace the credentials through
-`Url::splice`, which calls `String::replace_range` and moves the offsets
-after them by the change of length. Both return `false` and change nothing for a URL without a host,
-with an empty host, or with the scheme `file`.
+## Setters
+
+A setter replaces one component as the setter of the same attribute in the
+URL Standard does. It returns `false` and changes nothing when the standard
+ignores the value or the text would be too long. After a change, every offset
+is the one that `Url::parse` gives for the same text, so `==` treats both URLs
+as equal. The only exception is a change to the scheme `file`, described below.
+
+`Url::replace` checks the new length, calls `String::replace_range`, and
+returns the change of length as a wrapping `u32`, which the setter adds to the
+offsets after the component. `Url::move_path` moves the path, the query, and
+the fragment, and `Url::splice` moves the host with them.
+
+| Setter                         | Attribute              | Ignored by the standard for                                                   |
+| ------------------------------ | ---------------------- | ----------------------------------------------------------------------------- |
+| `set_scheme`                   | `protocol`             | A value that is no scheme, a change between a special and another scheme, `file` for a URL with credentials or a port, and another scheme for a `file` URL without a host |
+| `set_username`, `set_password` | `username`, `password` | A URL without a host or with the scheme `file`                                |
+| `set_host`                     | `hostname`             | An opaque path, a host that does not parse, a port in the value, and an empty host that the URL needs |
+| `set_port`                     | `port`                 | A URL without a host or with the scheme `file`                                |
+| `set_path`                     | `pathname`             | An opaque path                                                                |
+| `set_query`, `set_fragment`    | `search`, `hash`       | Nothing                                                                       |
+
+- `set_scheme` reads the scheme with `parse::scheme_end`, and calls
+  `set_port` with the port that the URL has, which drops the default port of
+  the new scheme. The standard keeps the host and the path as they are, so
+  `http://localhost/` becomes `file://localhost/`, and `http://h/C|/` becomes
+  `file://h/C|/`. `Url::parse` drops the host of the first and writes the path
+  of the second as `/C:/`, so neither text parses to an equal `Url`.
+- `set_host` finds the end of the host with `parse::segment_end` and a port
+  with `parse::port_colon`, as `Draft::authority` does, and writes the host
+  with `parse::host`. A URL without an authority gets the `//`, and loses the
+  `/.` that `Draft::seal` has put before its path.
+- `set_path` calls `parse::with_path`, which percent-encodes `?` and `#` first
+  so that they end no segment, and then writes the segments into a `Draft`
+  that `Draft::copy` has started from the URL.
+- `set_query` and `set_fragment` take the text after the `?` or the `#`, and
+  `None` removes the mark as well. The setters of the standard take the mark as
+  part of the text, and an empty text removes it.
+
+The setters that the standard runs through its parser remove tabs and line
+breaks with `parse::unbroken`. The setters of the credentials percent-encode
+them. The standard also has setters for `host`, which takes a host and a port in
+one text, and for `href`. `Url` has neither, because `set_host` with `set_port`
+and `Url::parse` do the same.
 
 ## Parsing
 
 `parse::parse` trims the leading and trailing bytes up to the space, and
-copies the input without its tabs and line breaks only when it holds one.
-`resolve` then looks for a scheme and picks the state the rest starts in.
+`unbroken` copies the input without its tabs and line breaks only when it holds
+one. `resolve` then looks for a scheme and picks the state the rest starts in.
 
 ```mermaid
 flowchart TD
@@ -82,11 +121,12 @@ far. `Draft::new` starts one from a scheme, and `Draft::copy` from the part
 of a base that a relative reference keeps. The steps append to that text,
 so a URL is built in one `String`.
 
-- `Draft::path` writes one segment at a time. A `..` segment, also written
-  as `%2e%2e` in either case, truncates the text at the last slash of the
-  path through `shorten`, and a `.` segment writes nothing. Under the scheme
-  `file`, `shorten` keeps a path that is only a drive letter, and a first
-  segment such as `C|` is written as `C:`.
+- `Draft::path` writes the path with `Draft::segments` and the rest with
+  `Draft::tail`. `Draft::segments` writes one segment at a time. A `..`
+  segment, also written as `%2e%2e` in either case, truncates the text at the
+  last slash of the path through `shorten`, and a `.` segment writes nothing.
+  Under the scheme `file`, `shorten` keeps a path that is only a drive letter,
+  and a first segment such as `C|` is written as `C:`.
 - `Draft::seal` inserts `/.` before a path that starts with `//` when the
   URL has no authority, so that the path is not read as a host when the
   text is parsed again.
@@ -227,4 +267,7 @@ label whose delta overflows.
 with a small JSON reader of its own and compares every component of each
 row with what `Url` returns. It checks that a row with a failure is refused,
 and parses an input whose row names the bases that help it against one base
-of each kind. The license of the file is `tests/data/LICENSE.md`.
+of each kind. It also reads `tests/data/setters_tests.json` and compares the
+text after each setter with the `href` of the row, and the `Url` with the one
+that this text parses to. It leaves out the rows of `host` and `href`. The
+license of both files is `tests/data/LICENSE.md`.
