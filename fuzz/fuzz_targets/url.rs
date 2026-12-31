@@ -30,8 +30,17 @@ fn check(url: &Url) {
     }
 }
 
+fn change(url: &mut Url, set: impl FnOnce(&mut Url) -> bool) {
+    let before = url.clone();
+    if set(url) {
+        check(url);
+    } else {
+        assert_eq!(*url, before);
+    }
+}
+
 fuzz_target!(|input: &str| {
-    let mut lines = input.splitn(4, '\n');
+    let mut lines = input.splitn(10, '\n');
     let Some(Ok(base)) = lines.next().map(Url::parse) else {
         return;
     };
@@ -41,19 +50,35 @@ fuzz_target!(|input: &str| {
     };
     check(&url);
     if let Some(username) = lines.next() {
-        let before = url.clone();
-        if url.set_username(username) {
-            check(&url);
-        } else {
-            assert_eq!(url, before);
-        }
+        change(&mut url, |url| url.set_username(username));
     }
     if let Some(password) = lines.next() {
+        change(&mut url, |url| url.set_password(Some(password)));
+    }
+    if let Some(host) = lines.next() {
+        change(&mut url, |url| url.set_host(host));
+    }
+    if let Some(port) = lines.next() {
+        change(&mut url, |url| url.set_port(port.parse().ok()));
+    }
+    if let Some(path) = lines.next() {
+        change(&mut url, |url| url.set_path(path));
+    }
+    if let Some(query) = lines.next() {
+        change(&mut url, |url| url.set_query(Some(query)));
+    }
+    if let Some(fragment) = lines.next() {
+        change(&mut url, |url| url.set_fragment(Some(fragment)));
+    }
+    if let Some(scheme) = lines.next() {
         let before = url.clone();
-        if url.set_password(Some(password)) {
-            check(&url);
-        } else {
+        if !url.set_scheme(scheme) {
             assert_eq!(url, before);
+        } else if url.scheme() == "file" {
+            assert!(url.as_str().is_ascii());
+            assert!(Url::parse(url.as_str()).is_ok());
+        } else {
+            check(&url);
         }
     }
 });
