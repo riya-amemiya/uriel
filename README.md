@@ -1,6 +1,6 @@
 # uriel
 
-URL parser of the [URL Standard](https://url.spec.whatwg.org/). It parses an absolute URL, resolves a relative reference against a base, and keeps the URL in its serialized form. The crate has no `unsafe`, and its only dependency is [`runicode`](https://crates.io/crates/runicode), which holds the Unicode 17.0.0 data of international domain names.
+URL parser of the [URL Standard](https://url.spec.whatwg.org/). It parses an absolute URL, resolves a relative reference against a base, and keeps the URL in its serialized form. The crate has no `unsafe`, and its only dependency is [`runicode`](https://crates.io/crates/runicode), which holds the Unicode 18.0.0 data of international domain names.
 
 ## Installation
 

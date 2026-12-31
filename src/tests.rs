@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use runicode::{BIDI_AL, BIDI_AN, BIDI_R, GT_M};
+use runicode::{BidiClass, CategoryGroup};
 
 use super::*;
 
@@ -1457,7 +1457,7 @@ fn may_read_right_to_left_is_true_for_every_code_point_of_the_classes_r_al_and_a
         code_points().find(|&c| {
             matches!(
                 runicode::bidi_class(u32::from(c)),
-                BIDI_R | BIDI_AL | BIDI_AN
+                BidiClass::RightToLeft | BidiClass::ArabicLetter | BidiClass::ArabicNumber
             ) && !idna::may_read_right_to_left(c)
         }),
         None
@@ -1468,7 +1468,8 @@ fn may_read_right_to_left_is_true_for_every_code_point_of_the_classes_r_al_and_a
 fn mark_is_true_for_the_code_points_whose_general_category_is_a_mark() {
     assert_eq!(
         code_points().find(|&c| {
-            idna::mark(c) != (runicode::gentype(runicode::general_category(u32::from(c))) == GT_M)
+            idna::mark(c)
+                != (runicode::general_category(u32::from(c)).group() == CategoryGroup::Mark)
         }),
         None
     );

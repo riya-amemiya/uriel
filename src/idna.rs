@@ -1,33 +1,49 @@
 use std::borrow::Cow;
 
-use runicode::{
-    BIDI_AL, BIDI_AN, BIDI_BN, BIDI_CS, BIDI_EN, BIDI_ES, BIDI_ET, BIDI_L, BIDI_NSM, BIDI_ON,
-    BIDI_R, GT_M, Idna, JT_D, JT_L, JT_R, JT_T,
-};
+use runicode::{BidiClass, CategoryGroup, Idna, JoiningType};
 
 use crate::punycode;
 
 const PREFIX: &str = "xn--";
 
-const fn mask(classes: &[u8]) -> u32 {
+const fn bit(class: BidiClass) -> u32 {
+    1 << class as u32
+}
+
+const fn mask(classes: &[BidiClass]) -> u32 {
     let mut bits = 0;
     let mut i = 0;
     while i < classes.len() {
-        bits |= 1 << classes[i];
+        bits |= bit(classes[i]);
         i += 1;
     }
     bits
 }
 
-const RIGHT_TO_LEFT: u32 = mask(&[BIDI_R, BIDI_AL, BIDI_AN]);
+const RIGHT_TO_LEFT: u32 = mask(&[
+    BidiClass::RightToLeft,
+    BidiClass::ArabicLetter,
+    BidiClass::ArabicNumber,
+]);
 const NEUTRAL: u32 = mask(&[
-    BIDI_EN, BIDI_ES, BIDI_CS, BIDI_ET, BIDI_ON, BIDI_BN, BIDI_NSM,
+    BidiClass::EuropeanNumber,
+    BidiClass::EuropeanSeparator,
+    BidiClass::CommonSeparator,
+    BidiClass::EuropeanTerminator,
+    BidiClass::OtherNeutral,
+    BidiClass::BoundaryNeutral,
+    BidiClass::NonspacingMark,
 ]);
 const IN_RIGHT: u32 = NEUTRAL | RIGHT_TO_LEFT;
-const IN_LEFT: u32 = NEUTRAL | mask(&[BIDI_L]);
-const END_RIGHT: u32 = mask(&[BIDI_R, BIDI_AL, BIDI_EN, BIDI_AN]);
-const END_LEFT: u32 = mask(&[BIDI_L, BIDI_EN]);
-const BOTH_NUMBERS: u32 = mask(&[BIDI_EN, BIDI_AN]);
+const IN_LEFT: u32 = NEUTRAL | mask(&[BidiClass::LeftToRight]);
+const END_RIGHT: u32 = mask(&[
+    BidiClass::RightToLeft,
+    BidiClass::ArabicLetter,
+    BidiClass::EuropeanNumber,
+    BidiClass::ArabicNumber,
+]);
+const END_LEFT: u32 = mask(&[BidiClass::LeftToRight, BidiClass::EuropeanNumber]);
+const BOTH_NUMBERS: u32 = mask(&[BidiClass::EuropeanNumber, BidiClass::ArabicNumber]);
 
 const FIRST_MARK: char = '\u{300}';
 
@@ -118,8 +134,11 @@ fn valid(label: &str) -> bool {
         && label.char_indices().all(|(at, c)| match c {
             '\u{200c}' => {
                 virama(&label[..at])
-                    || (joins(label[..at].chars().rev(), JT_L)
-                        && joins(label[at + c.len_utf8()..].chars(), JT_R))
+                    || (joins(label[..at].chars().rev(), JoiningType::LeftJoining)
+                        && joins(
+                            label[at + c.len_utf8()..].chars(),
+                            JoiningType::RightJoining,
+                        ))
             }
             '\u{200d}' => virama(&label[..at]),
             c => matches!(runicode::idna(u32::from(c)), Idna::Valid | Idna::Deviation),
@@ -128,8 +147,8 @@ fn valid(label: &str) -> bool {
 
 pub(crate) fn mark(c: char) -> bool {
     c >= FIRST_MARK
-        && !(may_read_right_to_left(c) && RIGHT_TO_LEFT & 1 << class(c) != 0)
-        && runicode::gentype(runicode::general_category(u32::from(c))) == GT_M
+        && !(may_read_right_to_left(c) && RIGHT_TO_LEFT & bit(class(c)) != 0)
+        && runicode::general_category(u32::from(c)).group() == CategoryGroup::Mark
 }
 
 fn virama(before: &str) -> bool {
@@ -139,10 +158,11 @@ fn virama(before: &str) -> bool {
         .is_some_and(|c| runicode::is_virama(u32::from(c)))
 }
 
-fn joins(mut side: impl Iterator<Item = char>, toward: u8) -> bool {
+fn joins(mut side: impl Iterator<Item = char>, toward: JoiningType) -> bool {
     side.find_map(|c| {
         let kind = runicode::joining_type(u32::from(c));
-        (kind != JT_T).then_some(kind == toward || kind == JT_D)
+        (kind != JoiningType::Transparent)
+            .then_some(kind == toward || kind == JoiningType::DualJoining)
     })
     .unwrap_or(false)
 }
@@ -157,7 +177,7 @@ pub(crate) fn may_read_right_to_left(c: char) -> bool {
 fn reads_right_to_left(label: &str) -> bool {
     label
         .chars()
-        .any(|c| may_read_right_to_left(c) && RIGHT_TO_LEFT & 1 << class(c) != 0)
+        .any(|c| may_read_right_to_left(c) && RIGHT_TO_LEFT & bit(class(c)) != 0)
 }
 
 fn ordered(domain: &str) -> bool {
@@ -169,49 +189,53 @@ fn ordered(domain: &str) -> bool {
     })
 }
 
-pub(crate) fn class(c: char) -> u8 {
+pub(crate) fn class(c: char) -> BidiClass {
     match c {
-        'a'..='z' => BIDI_L,
-        '0'..='9' => BIDI_EN,
-        '-' => BIDI_ES,
-        '\u{5c8}'..='\u{5ff}' => BIDI_R,
-        '\u{61b}'..='\u{64a}' | '\u{671}'..='\u{6d5}' => BIDI_AL,
+        'a'..='z' => BidiClass::LeftToRight,
+        '0'..='9' => BidiClass::EuropeanNumber,
+        '-' => BidiClass::EuropeanSeparator,
+        '\u{5ca}'..='\u{5ff}' => BidiClass::RightToLeft,
+        '\u{61b}'..='\u{64a}' | '\u{671}'..='\u{6d5}' => BidiClass::ArabicLetter,
         c => runicode::bidi_class(u32::from(c)),
     }
 }
 
 struct Classes {
     seen: u32,
-    first: u8,
-    last: u8,
+    first: BidiClass,
+    last: BidiClass,
 }
 
 impl Classes {
     fn of(label: &str) -> Self {
         let mut classes = label.chars().map(class);
-        let first = classes.next().unwrap_or(BIDI_L);
+        let first = classes.next().unwrap_or(BidiClass::LeftToRight);
         classes.fold(
             Self {
-                seen: 1 << first,
+                seen: bit(first),
                 first,
                 last: first,
             },
             |all, class| Self {
-                seen: all.seen | 1 << class,
+                seen: all.seen | bit(class),
                 first,
-                last: if class == BIDI_NSM { all.last } else { class },
+                last: if class == BidiClass::NonspacingMark {
+                    all.last
+                } else {
+                    class
+                },
             },
         )
     }
 
     fn ordered(&self) -> bool {
         match self.first {
-            BIDI_R | BIDI_AL => {
+            BidiClass::RightToLeft | BidiClass::ArabicLetter => {
                 self.seen & !IN_RIGHT == 0
-                    && END_RIGHT & 1 << self.last != 0
+                    && END_RIGHT & bit(self.last) != 0
                     && self.seen & BOTH_NUMBERS != BOTH_NUMBERS
             }
-            BIDI_L => self.seen & !IN_LEFT == 0 && END_LEFT & 1 << self.last != 0,
+            BidiClass::LeftToRight => self.seen & !IN_LEFT == 0 && END_LEFT & bit(self.last) != 0,
             _ => false,
         }
     }
