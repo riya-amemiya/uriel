@@ -39,7 +39,10 @@ cargo +nightly fuzz run url -- -runs=100000
 - `runicode` is the only dependency and holds the Unicode data. `url` is a
   dev-dependency for the benchmark. A new dependency needs the approval of the
   maintainer and an exact version when it is a dev-dependency.
-- Source files carry no comments. Add one only when the maintainer asks for it.
+- The crate and each public type, variant, and function have a doc comment that
+  says what it is or does and when it fails. A change of the behavior changes
+  the doc comment with it. Source files carry no other comments. Add one only
+  when the maintainer asks for it.
 - Clippy pedantic passes with `-D warnings`. The lints that are off stand in
   `[lints.clippy]` of `Cargo.toml`, and no file adds an `#[allow]`.
 - The result of a parse follows the URL Standard. Where the standard and the
