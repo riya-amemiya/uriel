@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use crate::encode;
@@ -13,23 +14,42 @@ pub(crate) fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-fn special(scheme: &str) -> bool {
+pub(crate) fn special(scheme: &str) -> bool {
     scheme == "file" || default_port(scheme).is_some()
 }
 
 pub(crate) fn parse(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
-    let trimmed = input.trim_matches(|c| c <= ' ');
-    if trimmed
+    resolve(&unbroken(input.trim_matches(|c| c <= ' ')), base)
+}
+
+pub(crate) fn unbroken(input: &str) -> Cow<'_, str> {
+    if input
         .bytes()
         .any(|byte| matches!(byte, b'\t' | b'\n' | b'\r'))
     {
-        resolve(&trimmed.replace(['\t', '\n', '\r'], ""), base)
+        Cow::Owned(input.replace(['\t', '\n', '\r'], ""))
     } else {
-        resolve(trimmed, base)
+        Cow::Borrowed(input)
     }
 }
 
-fn scheme_end(input: &[u8]) -> Option<usize> {
+pub(crate) fn with_path(url: &Url, path: &str) -> Result<Url, ParseError> {
+    let special = special(url.scheme());
+    let mut input = String::with_capacity(path.len());
+    encode::push(&mut input, &unbroken(path), &encode::PATH);
+    let mut draft = Draft::copy(url, input.len());
+    if special || !draft.authority || !input.is_empty() {
+        draft.segments(
+            input
+                .strip_prefix(|c| c == '/' || (special && c == '\\'))
+                .unwrap_or(&input),
+            special,
+        );
+    }
+    draft.keep_query(url, url.fragment())
+}
+
+pub(crate) fn scheme_end(input: &[u8]) -> Option<usize> {
     input
         .first()
         .filter(|first| first.is_ascii_alphabetic())
@@ -44,7 +64,7 @@ fn scheme_end(input: &[u8]) -> Option<usize> {
 fn resolve(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
     let Some(end) = scheme_end(input.as_bytes()) else {
         let base = base.ok_or(ParseError::RelativeUrlWithoutBase)?;
-        if base.text.as_bytes().get(base.scheme_end as usize + 1) != Some(&b'/') {
+        if base.has_opaque_path() {
             let fragment = input
                 .strip_prefix('#')
                 .ok_or(ParseError::RelativeUrlWithCannotBeABaseBase)?;
@@ -86,6 +106,40 @@ fn resolve(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
     }
 }
 
+pub(crate) fn host(name: &str, scheme: &str, out: &mut String) -> Result<HostKind, ParseError> {
+    let file = scheme == "file";
+    let special = special(scheme);
+    if name.is_empty() {
+        return if special && !file {
+            Err(ParseError::EmptyHost)
+        } else {
+            Ok(HostKind::None)
+        };
+    }
+    let start = out.len();
+    let host = host::parse(name, special, out)?;
+    if file && &out[start..] == "localhost" {
+        out.truncate(start);
+        return Ok(HostKind::None);
+    }
+    Ok(host)
+}
+
+pub(crate) fn segment_end(input: &str, special: bool) -> usize {
+    input
+        .bytes()
+        .position(|byte| matches!(byte, b'/' | b'?' | b'#') || (special && byte == b'\\'))
+        .unwrap_or(input.len())
+}
+
+pub(crate) fn port_colon(hostport: &str) -> Option<usize> {
+    let mut inside = false;
+    hostport.bytes().position(|byte| {
+        inside = (inside || byte == b'[') && byte != b']';
+        byte == b':' && !inside
+    })
+}
+
 fn relative(input: &str, base: &Url) -> Result<Url, ParseError> {
     let special = special(base.scheme());
     let slash = |byte: Option<&u8>| matches!(byte, Some(b'/')) || (special && byte == Some(&b'\\'));
@@ -118,21 +172,12 @@ fn file(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
     let bytes = input.as_bytes();
     if slash(bytes.first()) && slash(bytes.get(1)) {
         let rest = &input[2..];
-        let end = rest
-            .bytes()
-            .position(|byte| matches!(byte, b'/' | b'\\' | b'?' | b'#'))
-            .unwrap_or(rest.len());
+        let end = segment_end(rest, true);
         let mut draft = Draft::file(input.len());
         if drive_letter(&rest.as_bytes()[..end]) {
             return draft.path(rest, true);
         }
-        if end > 0 {
-            draft.host = host::parse(&rest[..end], true, &mut draft.text)?;
-        }
-        if &draft.text[draft.host_start..] == "localhost" {
-            draft.text.truncate(draft.host_start);
-            draft.host = HostKind::None;
-        }
+        draft.host = host(&rest[..end], "file", &mut draft.text)?;
         draft.host_end = draft.text.len();
         draft.path_start = draft.host_end;
         let rest = &rest[end..];
@@ -283,11 +328,7 @@ impl Draft {
     }
 
     fn authority(mut self, input: &str, special: bool) -> Result<Url, ParseError> {
-        let end = input
-            .bytes()
-            .position(|byte| matches!(byte, b'/' | b'?' | b'#') || (special && byte == b'\\'))
-            .unwrap_or(input.len());
-        let (authority, rest) = input.split_at(end);
+        let (authority, rest) = input.split_at(segment_end(input, special));
         self.slashes();
         let hostport = match authority.rsplit_once('@') {
             Some((_, "")) => return Err(ParseError::EmptyHost),
@@ -307,11 +348,7 @@ impl Draft {
             None => authority,
         };
         self.host_start = self.text.len();
-        let mut inside = false;
-        let (name, port) = match hostport.bytes().position(|byte| {
-            inside = (inside || byte == b'[') && byte != b']';
-            byte == b':' && !inside
-        }) {
+        let (name, port) = match port_colon(hostport) {
             Some(colon) => (&hostport[..colon], Some(&hostport[colon + 1..])),
             None => (hostport, None),
         };
@@ -347,13 +384,15 @@ impl Draft {
         }
     }
 
-    fn path(mut self, mut input: &str, special: bool) -> Result<Url, ParseError> {
+    fn path(mut self, input: &str, special: bool) -> Result<Url, ParseError> {
+        let rest = self.segments(input, special);
+        self.tail(rest, special)
+    }
+
+    fn segments<'a>(&mut self, mut input: &'a str, special: bool) -> &'a str {
         let file = self.scheme() == "file";
         loop {
-            let end = input
-                .bytes()
-                .position(|byte| matches!(byte, b'/' | b'?' | b'#') || (special && byte == b'\\'))
-                .unwrap_or(input.len());
+            let end = segment_end(input, special);
             let segment = &input[..end];
             let more = matches!(input.as_bytes().get(end), Some(b'/' | b'\\'));
             if double_dot(segment.as_bytes()) {
@@ -375,7 +414,7 @@ impl Draft {
                 encode::push(&mut self.text, segment, &encode::PATH);
             }
             if !more {
-                return self.tail(&input[end..], special);
+                return &input[end..];
             }
             input = &input[end + 1..];
         }
